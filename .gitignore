@@ -1,0 +1,9 @@
+.env
+*.db
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+mindflow_emotion_model/
+training_checkpoints/
+.DS_Store
