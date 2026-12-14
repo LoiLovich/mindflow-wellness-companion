@@ -7,6 +7,7 @@ import re
 import sqlite3
 import wave
 from datetime import datetime
+from typing import Optional
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -208,6 +209,52 @@ def _query_hf_classification(text: str, model_id: str) -> list[tuple[str, float]
     ]
 
 
+def _classify_with_gemini_fallback(text: str) -> Optional[list[tuple[str, float]]]:
+    api_key = (
+        st.session_state.get("active_gemini_key")
+        or get_secret_or_env("GEMINI_API_KEY")
+        or get_secret_or_env("GOOGLE_API_KEY")
+    ).strip()
+    model_name = (
+        st.session_state.get("active_gemini_model")
+        or get_secret_or_env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+    ).strip() or DEFAULT_GEMINI_MODEL
+
+    if not api_key or genai is None or types is None:
+        return None
+
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        "Classify the emotional state of the user message across these exact 6 labels: "
+        "anxiety_fear, sadness_grief, anger_frustration, overwhelm_confusion, positive_recovery, neutral.\n"
+        "Return ONLY a JSON object where each key is one of those 6 exact labels and each value is a float "
+        "probability between 0.0 and 1.0 summing to 1.0.\n"
+        f"User message: {text}"
+    )
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+    )
+
+    scores = json.loads(response.text)
+    if not isinstance(scores, dict):
+        return None
+
+    raw_pairs = [(lbl, max(0.0, float(scores.get(lbl, 0.0)))) for lbl in TARGET_LABELS]
+    total_prob = sum(score for _, score in raw_pairs)
+    if total_prob <= 0:
+        return None
+
+    normalized = [(lbl, round(score / total_prob, 4)) for lbl, score in raw_pairs]
+    ranked = sorted(normalized, key=lambda x: x[1], reverse=True)
+    return ranked[:5]
+
+
 def analyze_text_emotion(text: str) -> dict:
     top_emotions = None
     try:
@@ -219,11 +266,18 @@ def analyze_text_emotion(text: str) -> dict:
                 top_emotions = _query_hf_classification(text, FALLBACK_MODEL_ID)
                 st.session_state.classifier_status = f"Fallback active: `{FALLBACK_MODEL_ID}`"
             except Exception:
-                st.session_state.classifier_status = "HF API temporarily unavailable"
-        else:
-            st.session_state.classifier_status = "HF API temporarily unavailable"
+                pass
 
     if not top_emotions:
+        try:
+            top_emotions = _classify_with_gemini_fallback(text)
+            if top_emotions:
+                st.session_state.classifier_status = "Active: Gemini Emotion Classifier (HF fallback)"
+        except Exception:
+            pass
+
+    if not top_emotions:
+        st.session_state.classifier_status = "Classifier unavailable (check HF_TOKEN / GEMINI_API_KEY)"
         top_emotions = [("neutral", 0.60)]
 
     raw_primary, primary_score = top_emotions[0]
@@ -658,6 +712,9 @@ with st.sidebar:
                         st.rerun()
                     else:
                         st.error("Mot de passe incorrect.")
+
+st.session_state.active_gemini_key = active_api_key
+st.session_state.active_gemini_model = active_model_name
 
 
 # ---------------------------------------------------------
