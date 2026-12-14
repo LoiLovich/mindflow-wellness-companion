@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -32,6 +33,7 @@ st.set_page_config(
 
 DB_PATH = "mindflow_interactions.db"
 FALLBACK_MODEL_ID = "SamLowe/roberta-base-go_emotions"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 TARGET_LABELS = [
     "anxiety_fear",
@@ -71,7 +73,7 @@ def get_hf_client():
 hf_client = get_hf_client()
 
 # ---------------------------------------------------------
-# 2. SQLite Database Layer (Logs Prompts & Timestamps)
+# 2. SQLite Database Layer (Logs Text & Voice Transcripts)
 # ---------------------------------------------------------
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -216,10 +218,10 @@ def analyze_text_emotion(text: str) -> dict:
             try:
                 top_emotions = _query_hf_classification(text, FALLBACK_MODEL_ID)
                 st.session_state.classifier_status = f"Fallback active: `{FALLBACK_MODEL_ID}`"
-            except Exception as fallback_exc:
-                st.session_state.classifier_status = f"HF API unavailable ({type(fallback_exc).__name__})"
+            except Exception:
+                st.session_state.classifier_status = "HF API temporarily unavailable"
         else:
-            st.session_state.classifier_status = "HF API unavailable"
+            st.session_state.classifier_status = "HF API temporarily unavailable"
 
     if not top_emotions:
         top_emotions = [("neutral", 0.60)]
@@ -296,7 +298,7 @@ def analyze_voice_multimodal(audio_bytes: bytes, mime_type: str, api_key: str, m
     prosody = extract_acoustic_prosody(audio_bytes)
 
     if not api_key or genai is None or types is None:
-        return {"error": "A Gemini API key is required to transcribe and analyze voice recordings."}
+        return {"error": "Voice analysis is currently unavailable. Please type your message instead."}
 
     try:
         client = genai.Client(api_key=api_key.strip())
@@ -357,8 +359,8 @@ def analyze_voice_multimodal(audio_bytes: bytes, mime_type: str, api_key: str, m
             "cluster": final_cluster,
             "vocal_tone": f"{vocal_desc} ({prosody['summary']})",
         }
-    except Exception as exc:
-        return {"error": f"Voice analysis failed: {exc}"}
+    except Exception:
+        return {"error": "Voice analysis failed temporarily. Please try again or type your message."}
 
 
 def compute_trajectory(history: list, current_valence: float) -> dict:
@@ -543,8 +545,8 @@ def generate_adaptive_response(
             )
             if response.text:
                 return response.text.strip()
-        except Exception as exc:
-            return f"{policy['fallback_template']}\n\n*(Switched to offline adaptive engine: {exc})*"
+        except Exception:
+            return policy["fallback_template"]
 
     return policy["fallback_template"]
 
@@ -569,9 +571,21 @@ if "last_audio_hash" not in st.session_state:
 if "classifier_status" not in st.session_state:
     st.session_state.classifier_status = f"Target: `{MODEL_SOURCE}`"
 
+if "is_admin" not in st.session_state:
+    st.session_state.is_admin = False
+
 # ---------------------------------------------------------
-# 7. Sidebar: Live NLP Telemetry & Trajectory Dashboard
+# 7. Sidebar: Telemetry (Public) & Admin Controls (Private)
 # ---------------------------------------------------------
+server_gemini_key = (
+    get_secret_or_env("GEMINI_API_KEY") or get_secret_or_env("GOOGLE_API_KEY")
+).strip()
+server_gemini_model = get_secret_or_env("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+admin_password = get_secret_or_env("ADMIN_PASSWORD", "").strip()
+
+active_api_key = server_gemini_key
+active_model_name = server_gemini_model
+
 with st.sidebar:
     st.header("🧠 Emotional Trajectory Monitor")
     st.caption(f"Classifier: **{MODEL_BADGE}**")
@@ -604,28 +618,46 @@ with st.sidebar:
         st.info("Type a message or record a voice note to start tracking emotional trajectory.")
 
     st.divider()
-    with st.expander("⚙️ Gemini API Settings", expanded=False):
-        server_gemini_key = (
-            get_secret_or_env("GEMINI_API_KEY") or get_secret_or_env("GOOGLE_API_KEY")
-        ).strip()
-        custom_api_key = st.text_input(
-            "Custom Gemini API Key (Optional)",
-            type="password",
-            value="",
-            placeholder="Using secure server key...",
-        )
-        active_api_key = custom_api_key.strip() if custom_api_key.strip() else server_gemini_key
-        active_model_name = st.text_input("Gemini Model", value="gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
-        if active_api_key:
-            st.success("Gemini API active (server secret protected)")
-        else:
-            st.caption("No key detected—text runs offline; voice requires Gemini API key.")
-
     if st.button("Reset Current Session", use_container_width=True):
         st.session_state.messages = [st.session_state.messages[0]]
         st.session_state.trajectory_log = []
         st.session_state.last_audio_hash = ""
         st.rerun()
+
+    # Admin-only section: hidden from normal visitors
+    if st.session_state.is_admin:
+        st.divider()
+        with st.expander("⚙️ Gemini API Settings (Admin)", expanded=False):
+            custom_api_key = st.text_input(
+                "Custom Gemini API Key (Optional)",
+                type="password",
+                value="",
+                placeholder="Using secure server key...",
+            )
+            active_api_key = custom_api_key.strip() if custom_api_key.strip() else server_gemini_key
+            active_model_name = (
+                st.text_input("Gemini Model", value=server_gemini_model).strip() or DEFAULT_GEMINI_MODEL
+            )
+            if active_api_key:
+                st.success("Gemini API active (server secret protected)")
+            else:
+                st.warning("No GEMINI_API_KEY configured on server.")
+
+        if st.button("🔒 Quitter le mode Admin", use_container_width=True):
+            st.session_state.is_admin = False
+            st.rerun()
+    else:
+        with st.expander("🔒 Admin", expanded=False):
+            if not admin_password:
+                st.caption("Admin access disabled (set ADMIN_PASSWORD on Render).")
+            else:
+                pwd_input = st.text_input("Mot de passe", type="password", key="admin_login_pwd")
+                if st.button("Connexion", use_container_width=True):
+                    if hmac.compare_digest(pwd_input, admin_password):
+                        st.session_state.is_admin = True
+                        st.rerun()
+                    else:
+                        st.error("Mot de passe incorrect.")
 
 
 # ---------------------------------------------------------
@@ -693,15 +725,7 @@ def process_and_respond(
     st.session_state.messages.append({"role": "assistant", "content": reply, "meta": meta_tag})
 
 
-# ---------------------------------------------------------
-# 9. Main Interface Tabs
-# ---------------------------------------------------------
-st.title("🌿 Emotion-Adaptive Mental Wellness Companion")
-st.caption("Tracks fine-grained emotional trajectory across text and voice to adapt tone, pacing, and coping prompts.")
-
-tab_chat, tab_db = st.tabs(["💬 Wellness Companion (Text & Voice)", "🗄️ Emotion Database & Training Export"])
-
-with tab_chat:
+def render_chat_interface(api_key: str, model_name: str):
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -721,8 +745,8 @@ with tab_chat:
                 voice_result = analyze_voice_multimodal(
                     audio_bytes=audio_bytes,
                     mime_type=audio_recording.type or "audio/wav",
-                    api_key=active_api_key,
-                    model_name=active_model_name,
+                    api_key=api_key,
+                    model_name=model_name,
                 )
 
             if "error" in voice_result:
@@ -736,8 +760,8 @@ with tab_chat:
                     spoken_text,
                     voice_result,
                     input_mode="voice",
-                    api_key=active_api_key,
-                    model_name=active_model_name,
+                    api_key=api_key,
+                    model_name=model_name,
                 )
                 st.rerun()
 
@@ -748,85 +772,94 @@ with tab_chat:
             prompt,
             emotion_data,
             input_mode="text",
-            api_key=active_api_key,
-            model_name=active_model_name,
+            api_key=api_key,
+            model_name=model_name,
         )
         st.rerun()
 
-with tab_db:
-    st.subheader("Stored User Sentences Categorized by Detected Emotion")
+
+def render_admin_database():
+    st.subheader("Stored User Sentences & Voice Transcripts by Detected Emotion")
     st.caption(
         "Every typed or spoken prompt is stored in SQLite (`mindflow_interactions.db`) with its detected emotion "
         "and exact timestamp so you can download and retrain your model later."
     )
 
-    admin_password = get_secret_or_env("ADMIN_PASSWORD", "").strip()
-    can_view_db = True
-    if admin_password:
-        entered_pwd = st.text_input("Admin Password to View Stored Logs", type="password", value="")
-        if entered_pwd != admin_password:
-            can_view_db = False
-            st.info("Enter the admin password to inspect or export stored training sentences.")
+    all_df = fetch_db_records("All")
 
-    if can_view_db:
-        all_df = fetch_db_records("All")
+    if all_df.empty:
+        st.info("No prompts recorded yet. Send a text message or voice note in the Companion tab to populate the database.")
+        return
 
-        if all_df.empty:
-            st.info("No prompts recorded yet. Send a text message or voice note in the Companion tab to populate the database.")
-        else:
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Total Stored Prompts", len(all_df))
-            m2.metric("Text Prompts", int((all_df["input_type"] == "text").sum()))
-            m3.metric("Voice Prompts", int((all_df["input_type"] == "voice").sum()))
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Stored Prompts", len(all_df))
+    m2.metric("Text Prompts", int((all_df["input_type"] == "text").sum()))
+    m3.metric("Voice Prompts", int((all_df["input_type"] == "voice").sum()))
 
-            st.markdown("**Distribution by Detected Emotion:**")
-            counts_df = (
-                all_df["detected_emotion"]
-                .value_counts()
-                .rename_axis("Detected Emotion")
-                .reset_index(name="Sentence Count")
-            )
-            st.bar_chart(counts_df.set_index("Detected Emotion"), height=180)
+    st.markdown("**Distribution by Detected Emotion:**")
+    counts_df = (
+        all_df["detected_emotion"]
+        .value_counts()
+        .rename_axis("Detected Emotion")
+        .reset_index(name="Sentence Count")
+    )
+    st.bar_chart(counts_df.set_index("Detected Emotion"), height=180)
 
-            selected_emotion = st.selectbox(
-                "Filter stored sentences by emotion category:",
-                options=["All"] + TARGET_LABELS,
-            )
-            filtered_df = all_df if selected_emotion == "All" else fetch_db_records(selected_emotion)
+    selected_emotion = st.selectbox(
+        "Filter stored sentences by emotion category:",
+        options=["All"] + TARGET_LABELS,
+    )
+    filtered_df = all_df if selected_emotion == "All" else fetch_db_records(selected_emotion)
 
-            st.dataframe(
-                filtered_df[
-                    [
-                        "id",
-                        "created_at",
-                        "input_type",
-                        "detected_emotion",
-                        "confidence",
-                        "sentence",
-                        "vocal_tone",
-                        "trajectory_trend",
-                    ]
-                ],
-                hide_index=True,
+    st.dataframe(
+        filtered_df[
+            [
+                "id",
+                "created_at",
+                "input_type",
+                "detected_emotion",
+                "confidence",
+                "sentence",
+                "vocal_tone",
+                "trajectory_trend",
+            ]
+        ],
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    col_dl1, col_dl2 = st.columns(2)
+    csv_bytes = filtered_df.to_csv(index=False).encode("utf-8")
+    col_dl1.download_button(
+        label="⬇️ Download Filtered Dataset (CSV)",
+        data=csv_bytes,
+        file_name=f"mindflow_training_data_{selected_emotion}.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    if os.path.exists(DB_PATH):
+        with open(DB_PATH, "rb") as db_file:
+            col_dl2.download_button(
+                label="⬇️ Download Full SQLite Database (.db)",
+                data=db_file.read(),
+                file_name="mindflow_interactions.db",
+                mime="application/x-sqlite3",
                 use_container_width=True,
             )
 
-            col_dl1, col_dl2 = st.columns(2)
-            csv_bytes = filtered_df.to_csv(index=False).encode("utf-8")
-            col_dl1.download_button(
-                label="⬇️ Download Filtered Dataset (CSV)",
-                data=csv_bytes,
-                file_name=f"mindflow_training_data_{selected_emotion}.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
 
-            if os.path.exists(DB_PATH):
-                with open(DB_PATH, "rb") as db_file:
-                    col_dl2.download_button(
-                        label="⬇️ Download Full SQLite Database (.db)",
-                        data=db_file.read(),
-                        file_name="mindflow_interactions.db",
-                        mime="application/x-sqlite3",
-                        use_container_width=True,
-                    )
+# ---------------------------------------------------------
+# 9. Main Interface (Public Chat vs. Admin View)
+# ---------------------------------------------------------
+st.title("🌿 Emotion-Adaptive Mental Wellness Companion")
+st.caption("Tracks fine-grained emotional trajectory across text and voice to adapt tone, pacing, and coping prompts.")
+
+if st.session_state.is_admin:
+    tab_chat, tab_db = st.tabs(["💬 Wellness Companion (Text & Voice)", "🗄️ Emotion Database & Training Export"])
+    with tab_chat:
+        render_chat_interface(active_api_key, active_model_name)
+    with tab_db:
+        render_admin_database()
+else:
+    render_chat_interface(active_api_key, active_model_name)
